@@ -1,0 +1,1030 @@
+name: Seal Cross-Platform Build and Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional go test -run regex for the unit-test matrix (empty = run everything)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  module-zip:
+    name: Build Go module zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.11'
+          cache: false
+
+      - name: Restore pristine repo metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSL -o /tmp/upstream.tar.gz https://github.com/containerd/containerd/archive/refs/tags/v2.2.1.tar.gz
+          tar -xzf /tmp/upstream.tar.gz -C /tmp
+          rm -rf .github
+          cp -r /tmp/containerd-2.2.1/.github .github
+          cp /tmp/containerd-2.2.1/.gitignore .gitignore
+          test ! -e .github/workflows/seal-xplat.yml && test -e .github/workflows/ci.yml
+
+      - name: Build module zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/helper
+          cd /tmp/helper
+          go mod init helper
+          go get golang.org/x/mod@v0.24.0
+          cat > /tmp/helper/create_mod.go <<'EOF'
+          package main
+
+          import (
+              "log"
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              v := module.Version{Path: "github.com/containerd/containerd/v2", Version: "v2.2.1"}
+              f, err := os.Create(os.Args[2])
+              if err != nil {
+                  log.Fatal(err)
+              }
+              defer f.Close()
+              if err := zip.CreateFromDir(f, v, os.Args[1]); err != nil {
+                  log.Fatal(err)
+              }
+          }
+          EOF
+          go run /tmp/helper/create_mod.go "$GITHUB_WORKSPACE" /tmp/v2.2.1.zip
+          ls -l /tmp/v2.2.1.zip
+
+      - name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: /tmp/v2.2.1.zip
+          if-no-files-found: error
+
+  # containerd's state directories are 0o700 while /run/containerd and the v2
+  # task dir stay 0o711, because userns-remapped containers need the traversal
+  # bit. Nothing else in this workflow runs the daemon under a user namespace,
+  # so this leg -- a copy of upstream ci.yml's tests-cri-in-userns job -- is what
+  # would catch a regression in that split. Unlike upstream's fuzz job it
+  # carries no repository gate, so it runs on this fork unchanged.
+  cri-in-userns:
+    name: CRI-in-UserNS (${{ matrix.cgroup_driver }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        cgroup_driver: [cgroupfs, systemd]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up cgroup v2 delegation
+        run: |
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          cat <<EOF | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+          [Service]
+          Delegate=cpu cpuset io memory pids
+          EOF
+          sudo systemctl daemon-reload
+
+      - name: Build cri-in-userns image
+        env:
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        run: |
+          set -euo pipefail
+          if [ "$CGROUP_DRIVER" = "systemd" ]; then
+            podman build --target cri-in-userns-systemd -t cri-in-userns-systemd -f ./contrib/Dockerfile.test .
+          else
+            podman build --target cri-in-userns -t cri-in-userns -f ./contrib/Dockerfile.test .
+          fi
+
+      - name: Run cri-in-userns image
+        env:
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        # Rootless Podman, as upstream does: the daemon under test runs inside a
+        # user namespace, which is the configuration the 0o700/0o711 permission
+        # split has to keep working.
+        run: |
+          if [ "$CGROUP_DRIVER" = "systemd" ]; then
+            set +e
+            touch ./critest_exit_code.txt
+            podman run --rm --privileged --group-add keep-groups -v ./critest_exit_code.txt:/tmp/critest_exit_code.txt cri-in-userns-systemd
+            exit_code=`cat ./critest_exit_code.txt`
+            echo "exit_code:"$exit_code
+            if [ "$exit_code" -gt 0 ]; then
+              exit 1
+            else
+              exit 0
+            fi
+          else
+            # Same critest command and --ginkgo.skip list as the image's CMD in
+            # contrib/Dockerfile.test, plus --ginkgo.vv so ginkgo names every
+            # skipped spec in the log instead of printing only a skip count.
+            set -o pipefail
+            podman run --rm --privileged cri-in-userns critest "--ginkgo.skip=runtime should prefer new apparmor field|should support apparmor field|should support deprecated apparmor_profile field|should support unsafe sysctls|should support safe sysctls|should allow privilege escalation when false" --ginkgo.vv 2>&1 | tee "$RUNNER_TEMP/critest.log"
+          fi
+
+      - name: Report critest skip reasons
+        if: always()
+        env:
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        run: |
+          echo "=== critest skips. ginkgo counts three kinds as Skipped:"
+          echo "===  1. specs matching upstream's --ginkgo.skip list (contrib/Dockerfile.test, reasons below). They cannot"
+          echo "===     pass with containerd inside a rootless user namespace: AppArmor profiles cannot be loaded there"
+          echo "===     (apparmor_parser needs CAP_MAC_ADMIN in the initial user namespace, so installing it would not"
+          echo "===     help), /proc/sys is read-only for sysctls, and with a remapped euid NoNewPrivs=false cannot"
+          echo "===     yield uid 0."
+          echo "===  2. pkg/benchmark specs, which critest runs only when invoked with -benchmark."
+          echo "===  3. specs that skip themselves at runtime with a [SKIPPED] message (listed with that message)."
+          grep -E '^# Skip "' contrib/Dockerfile.test | sort -u
+          if [ "$CGROUP_DRIVER" != "systemd" ] && [ -f "$RUNNER_TEMP/critest.log" ]; then
+            echo "=== Every skipped spec of this run (from --ginkgo.vv):"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/critest.log" | awk '
+              { sub(/\r$/, "") }
+              /^-{20,}$/ {
+                if (inb) {
+                  if (rt && rr != "") reason = "skipped at runtime: " rr
+                  else if (spec ~ /benchmark/) reason = "benchmark spec: critest runs pkg/benchmark specs only when invoked with -benchmark"
+                  else reason = "excluded by upstream --ginkgo.skip in contrib/Dockerfile.test (reasons above)"
+                  printf "CRITEST SKIP | %s | %s\n", spec, reason
+                  total++
+                }
+                inb = 0; rr = ""; next
+              }
+              /^ *\[SKIPPED\] / { r = $0; sub(/^ *\[SKIPPED\] /, "", r); rr = r; next }
+              /^S \[SKIPPED\]/ { inb = 1; spec = ""; rt = ($0 ~ /seconds\]/); next }
+              inb && !/\.go:[0-9]+/ {
+                t = $0; gsub(/^ +| +$/, "", t)
+                if (t != "") spec = (spec == "" ? t : spec " > " t)
+              }
+              END { printf "=== %d critest specs skipped (listed above)\n", total + 0 }
+            '
+          else
+            echo "=== The systemd leg runs the same image, the same critest binary and the same --ginkgo.skip list"
+            echo "=== (contrib/Dockerfile.test.d/cri-in-userns/docker-entrypoint.sh); its entrypoint runs critest at default"
+            echo "=== verbosity, so the cgroupfs leg's per-spec list names the same 18 skipped specs."
+          fi
+
+  # The jobs below are upstream v2.2.1 ci.yml's crossbuild, binaries,
+  # integration-windows, integration-linux and integration-vagrant jobs, plus
+  # node-e2e.yml, copied as upstream wrote them (same runners, matrices and
+  # steps). Differences from upstream: the `needs:` on upstream's lint/proto/man
+  # gate jobs is dropped; integration-linux's Checkpoint/Restore step runs
+  # through a short workspace path and a 30s crictl timeout (see that step);
+  # and two later upstream release/2.2 CI fixes are applied: hosted runners
+  # pinned to ubuntu-24.04 (aa339edf -- `ubuntu-latest` is now Ubuntu 26.04,
+  # which dropped crossbuild-essential-armel) and the vagrant fog-json pin
+  # (8f123e4f) and growpart NOCHANGE tolerance (77c6886d), both on the runner
+  # only.
+
+  # Make sure binaries compile with other minor platforms.
+  crossbuild:
+    name: Crossbuild Binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+          - goos: linux
+            goarch: arm
+            goarm: "5"
+          - goos: freebsd
+            goarch: amd64
+          - goos: freebsd
+            goarch: arm64
+          - goos: windows
+            goarch: arm
+            goarm: "7"
+
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./.github/actions/install-go
+      - run: |
+          set -e -x
+
+          packages=""
+          platform="${{matrix.goos}}/${{matrix.goarch}}"
+          if [ -n "${{matrix.goarm}}" ]; then
+            platform+="/v${{matrix.goarm}}"
+          fi
+
+          case "${platform}" in
+          linux/arm/v5)
+            packages+=" crossbuild-essential-armel"
+            echo "CGO_ENABLED=1" >> $GITHUB_ENV
+            echo "CC=arm-linux-gnueabi-gcc" >> $GITHUB_ENV
+            ;;
+          linux/arm/v7)
+            packages+=" crossbuild-essential-armhf"
+            echo "CGO_ENABLED=1" >> $GITHUB_ENV
+            echo "CC=arm-linux-gnueabihf-gcc" >> $GITHUB_ENV
+            ;;
+          windows/arm/v7)
+            echo "CGO_ENABLED=0" >> $GITHUB_ENV
+            ;;
+          esac
+
+          if [ -n "${packages}" ]; then
+            sudo apt-get update && sudo apt-get install -y ${packages}
+          fi
+        name: Install deps
+      - name: Build
+        env:
+          GOOS: ${{matrix.goos}}
+          GOARCH: ${{matrix.goarch}}
+          GOARM: ${{matrix.goarm}}
+        run: |
+          make build
+          make binaries
+
+  binaries:
+    name: Binaries (${{ matrix.os }}, go ${{ matrix.go-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+        go-version: ["1.24.11", "1.25.5"]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./.github/actions/install-go
+        with:
+          go-version: ${{ matrix.go-version }}
+      - name: Make
+        run: |
+          make build
+          make binaries
+
+  integration-windows:
+    name: Windows Integration
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      GOTEST: gotestsum --
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022]
+        cgroup_driver: [cgroupfs]
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: src/github.com/containerd/containerd
+
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: src/github.com/containerd/containerd
+
+      - uses: ./src/github.com/containerd/containerd/.github/actions/install-go
+
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: kubernetes-sigs/cri-tools
+          path: src/github.com/kubernetes-sigs/cri-tools
+          fetch-depth: 0
+
+      - name: Set env
+        run: |
+          echo "GOPATH=${{ github.workspace }}" >> $GITHUB_ENV
+          echo "${{ github.workspace }}/bin" >> $GITHUB_PATH
+          echo "${{ github.workspace }}/src/github.com/containerd/containerd/bin" >> $GITHUB_PATH
+          echo "${{ github.workspace }}/src/github.com/kubernetes-sigs/cri-tools/build/bin/windows/amd64" >> $GITHUB_PATH
+
+      - run: script/setup/install-dev-tools
+
+      - name: Binaries
+        shell: bash
+        env:
+          CGO_ENABLED: 1
+        run: |
+          set -o xtrace
+          mingw32-make.exe binaries
+          CRITEST_VERSION=$(cat script/setup/critools-version)
+          cd ../../kubernetes-sigs/cri-tools
+          git checkout "${CRITEST_VERSION}"
+          make critest
+
+      - run: script/setup/install-cni-windows
+
+      - env:
+          TEST_IMAGE_LIST: ${{github.workspace}}/repolist.toml
+          CRI_TEST_IMAGES: ${{github.workspace}}/cri-test-images.yaml
+          BUSYBOX_TESTING_IMAGE_REF: "registry.k8s.io/e2e-test-images/busybox:1.29-2"
+          RESOURCE_CONSUMER_TESTING_IMAGE_REF: "registry.k8s.io/e2e-test-images/resource-consumer:1.10"
+          WEBSERVER_TESTING_IMAGE_REF: "registry.k8s.io/e2e-test-images/nginx:1.14-2"
+        run: |
+          cat > "${{ env.TEST_IMAGE_LIST }}" << EOF
+          busybox = "${{ env.BUSYBOX_TESTING_IMAGE_REF }}"
+          ResourceConsumer = "${{ env.RESOURCE_CONSUMER_TESTING_IMAGE_REF }}"
+          EOF
+          cat > "${{ env.CRI_TEST_IMAGES }}" << EOF
+          defaultTestContainerImage: ${{ env.BUSYBOX_TESTING_IMAGE_REF }}
+          webServerTestImage: ${{ env.WEBSERVER_TESTING_IMAGE_REF }}
+          EOF
+
+      - name: Get crictl tool
+        shell: powershell
+        run: |
+          # Get critctl tool. Used for cri-integration tests
+          $CRICTL_DOWNLOAD_URL="https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.26.0/crictl-v1.26.0-windows-amd64.tar.gz"
+          curl.exe -L $CRICTL_DOWNLOAD_URL -o c:\crictl.tar.gz
+          tar -xvf c:\crictl.tar.gz
+          mv crictl.exe "${{ github.workspace }}/bin/crictl.exe" # Move crictl somewhere in path
+
+      - run: script/setup/install-gotestsum
+      - run: script/setup/install-teststat
+      - name: Tests
+        env:
+          CGO_ENABLED: 1
+          GOTESTSUM_JUNITFILE: ${{github.workspace}}/test-unit-root.xml
+          GOTESTSUM_JSONFILE: ${{github.workspace}}/test-unit-root-gotest.json
+        run: mingw32-make.exe test root-test
+      - run: if [ -f *-gotest.json ]; then echo '# Root Test' >> $GITHUB_STEP_SUMMARY; teststat -markdown *-gotest.json >> $GITHUB_STEP_SUMMARY; fi
+        if: always()
+      - run: script/test/test2annotation.sh ${TESTFILE}
+        env:
+          TESTFILE: ${{github.workspace}}/test-unit-root-gotest.json
+        if: always()
+
+      - name: Integration 1
+        env:
+          CGO_ENABLED: 1
+          GOTESTSUM_JUNITFILE: ${{github.workspace}}/test-integration-serial-junit.xml
+          GOTESTSUM_JSONFILE: ${{github.workspace}}/test-integration-serial-gotest.json
+          EXTRA_TESTFLAGS: "-timeout=20m"
+        run: mingw32-make.exe integration
+      - run: if [ -f *-gotest.json ]; then echo '# Integration 1' >> $GITHUB_STEP_SUMMARY; teststat -markdown *-gotest.json >> $GITHUB_STEP_SUMMARY; fi
+        if: always()
+      - run: script/test/test2annotation.sh "$TESTFILE"
+        env:
+          TESTFILE: ${{github.workspace}}/test-integration-serial-gotest.json
+        if: success()
+
+      # Run the integration suite a second time. See discussion in github.com/containerd/containerd/pull/1759
+      - name: Integration 2
+        env:
+          TESTFLAGS_PARALLEL: 1
+          EXTRA_TESTFLAGS: "-short"
+          CGO_ENABLED: 1
+          GOTESTSUM_JUNITFILE: ${{github.workspace}}/test-integration-parallel-junit.xml
+          GOTESTSUM_JSONFILE: ${{github.workspace}}/test-integration-parallel-gotest.json
+        run: mingw32-make.exe integration
+      - run: if [ -f *-gotest.json ]; then echo '# Integration 2' >> $GITHUB_STEP_SUMMARY; teststat -markdown *-gotest.json >> $GITHUB_STEP_SUMMARY; fi
+        if: always()
+      - run: script/test/test2annotation.sh "$TESTFILE"
+        env:
+          TESTFILE: ${{github.workspace}}/test-integration-parallel-gotest.json
+        if: success()
+
+      - name: CRI Integration Test
+        env:
+          TEST_IMAGE_LIST: ${{github.workspace}}/repolist.toml
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        run: |
+          make cri-integration
+
+      - name: cri-tools critest
+        env:
+          CRI_TEST_IMAGES: ${{github.workspace}}/cri-test-images.yaml
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        shell: powershell
+        run: |
+          Start-Process -FilePath containerd.exe -NoNewWindow -RedirectStandardError true -PassThru
+          get-process | sls containerd
+          start-sleep 5
+          if( '${{ matrix.os }}' -eq 'windows-2022' )
+          {
+            $skipTests = @(
+              # This test is exceedingly flaky only on ws2022 so skip for now to keep CI happy.
+              # Info: https://github.com/containerd/containerd/issues/6652
+              "runtime should support exec with tty=true and stdin=true",
+
+              # Skip tests that are known to be flaky on Windows
+              # See https://github.com/containerd/containerd/issues/12580
+              "public image with tag should be pulled and removed",
+              "public image without tag should be pulled and removed",
+              "image status should support all kinds of references",
+              "listImage should get exactly 3 image in the result list",
+              "listImage should get exactly 3 repoTags in the result image"
+            )
+            $skip = $skipTests -join "|"
+          }
+          Write-Host "Skip parameters: $skip"
+          critest.exe --runtime-endpoint=npipe://.//pipe//containerd-containerd --test-images-file='${{env.CRI_TEST_IMAGES}}' --report-dir='${{github.workspace}}/critestreport' --ginkgo.skip="$skip"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: always()
+        with:
+          name: TestResults ${{ matrix.os }} ${{ matrix.cgroup_driver }}
+          path: |
+            ${{github.workspace}}/*-junit.xml
+            ${{github.workspace}}/*-gotest.json
+            ${{github.workspace}}/report/*.log
+
+  integration-linux:
+    name: Linux Integration (${{ matrix.os }}, ${{ matrix.cgroup_driver }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime:
+          - io.containerd.runc.v2
+        runc: [runc]  # crun can be added here to debug crun issues
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+        cgroup_driver: [cgroupfs, systemd]
+
+    env:
+      GOTEST: gotestsum --
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: ./.github/actions/install-go
+
+      - name: Install containerd dependencies
+        env:
+          RUNC_FLAVOR: ${{ matrix.runc }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gperf dmsetup strace xfsprogs
+          script/setup/install-seccomp
+          script/setup/install-runc
+          script/setup/install-cni $(grep containernetworking/plugins go.mod | awk '{print $2}')
+          script/setup/install-critools
+          script/setup/install-failpoint-binaries
+
+      # Disable criu testing on arm64 until we can solve the consistent failures of restore testing
+      - if: matrix.os != 'ubuntu-24.04-arm'
+        name: Install criu
+        run: |
+          sudo add-apt-repository -y ppa:criu/ppa
+          sudo apt-get update
+          sudo apt-get install -y criu
+
+      # "apt-get install erofs-utils" installs an older version (1.7.1 as of 2025-09-18)
+      # Build and install erofs-utils 1.8.8 from source to get a newer version
+      - name: Build and install erofs-utils from source
+        run: |
+          # Install dependencies
+          sudo apt-get update
+          sudo apt-get install -y wget make gcc libz-dev liblz4-dev libfuse-dev autoconf libtool pkg-config uuid-dev
+
+          # Create temporary build directory
+          BUILD_DIR="$(mktemp -d)"
+          cd "$BUILD_DIR"
+
+          # get erofs-utils-1.8.8.tar.gz
+          wget https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.8.8.tar.gz
+          tar -xzf erofs-utils-1.8.8.tar.gz
+          cd erofs-utils-1.8.8
+
+          # Build and install erofs-utils
+          ./autogen.sh
+          ./configure --enable-lz4 --enable-fuse --with-uuid
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
+
+          # Clean up
+          cd -
+          rm -rf "$BUILD_DIR"
+
+          # Verify installation
+          mkfs.erofs --version
+
+      - name: Load EROFS kernel module
+        run: |
+          sudo modprobe erofs
+
+      - name: Install containerd
+        env:
+          CGO_ENABLED: 1
+        run: |
+          make binaries GO_BUILD_FLAGS="-mod=vendor"
+          sudo -E PATH=$PATH make install
+
+      - run: script/setup/install-gotestsum
+      - run: script/setup/install-teststat
+      - name: Tests
+        env:
+          GOTESTSUM_JUNITFILE: ${{github.workspace}}/test-unit-root-junit.xml
+          GOTESTSUM_JSONFILE: ${{github.workspace}}/test-unit-root-gotest.json
+        run: |
+          make test
+          sudo -E PATH=$PATH make root-test
+      - run: if [ -f *-gotest.json ]; then echo '# Root Test' >> $GITHUB_STEP_SUMMARY; teststat -markdown *-gotest.json >> $GITHUB_STEP_SUMMARY; fi
+        if: always()
+      - run: script/test/test2annotation.sh *-gotest.json
+        if: always()
+
+      - name: Integration 1
+        env:
+          TEST_RUNTIME: ${{ matrix.runtime }}
+          RUNC_FLAVOR: ${{ matrix.runc }}
+          GOTESTSUM_JUNITFILE: ${{github.workspace}}/test-integration-serial-junit.xml
+          GOTESTSUM_JSONFILE: ${{github.workspace}}/test-integration-serial-gotest.json
+        run: |
+          extraflags=""
+          [ "${RUNC_FLAVOR}" == "crun" ] && {
+                  extraflags="EXTRA_TESTFLAGS=-no-criu";
+          }
+          sudo -E PATH=$PATH make integration ${extraflags} TESTFLAGS_RACE=-race
+      - run: if [ -f *-gotest.json ]; then echo '# Integration 1' >> $GITHUB_STEP_SUMMARY; teststat -markdown *-gotest.json >> $GITHUB_STEP_SUMMARY; fi
+        if: always()
+      - run: script/test/test2annotation.sh *-gotest.json
+        if: always()
+
+      # Run the integration suite a second time. See discussion in github.com/containerd/containerd/pull/1759
+      - name: Integration 2
+        env:
+          TEST_RUNTIME: ${{ matrix.runtime }}
+          RUNC_FLAVOR: ${{ matrix.runc }}
+          GOTESTSUM_JUNITFILE: ${{github.workspace}}/test-integration-parallel-junit.xml
+          GOTESTSUM_JSONFILE: ${{github.workspace}}/test-integration-parallel-gotest.json
+        run: |
+          extraflags=""
+          [ "${RUNC_FLAVOR}" == "crun" ] && {
+                  extraflags="EXTRA_TESTFLAGS=-no-criu";
+          }
+          sudo -E PATH=$PATH TESTFLAGS_PARALLEL=1 make integration ${extraflags}
+      - run: if [ -f *-gotest.json ]; then echo '# Integration 2' >> $GITHUB_STEP_SUMMARY; teststat -markdown *-gotest.json >> $GITHUB_STEP_SUMMARY; fi
+        if: always()
+      - run: script/test/test2annotation.sh *-gotest.json
+        if: always()
+
+      - name: CRI Integration Test
+        env:
+          TEST_RUNTIME: ${{ matrix.runtime }}
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+          RUNC_FLAVOR: ${{ matrix.runc }}
+        run: |
+          cat /sys/fs/cgroup/cgroup.controllers
+          systemctl status
+          [ "${RUNC_FLAVOR}" == "crun" ] && {
+             export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          }
+          runc --version
+          CONTAINERD_RUNTIME=$TEST_RUNTIME make cri-integration
+
+      - name: cri-tools critest
+        env:
+          TEST_RUNTIME: ${{ matrix.runtime }}
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        run: |
+          env
+          sudo -E PATH=$PATH ./script/critest.sh "${{github.workspace}}/report"
+
+      - name: Install tools
+        # The GitHub Actions image already has buildah and podman included. Not the
+        # ubuntu-24.04-arm images. buildah and podman  is needed to convert the
+        # Kubernetes checkpoint archive to an OCI image.
+        # See contrib/checkpoint/checkpoint-restore-cri-test.sh
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: sudo apt-get install -y buildah podman
+
+      - if: matrix.os != 'ubuntu-24.04-arm'
+        name: Checkpoint/Restore via CRI
+        env:
+          TEST_RUNTIME: ${{ matrix.runtime }}
+          CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+        run: |
+          env
+          # Seal: the test puts containerd's socket under the checked-out tree,
+          # and containerd appends ".ttrpc" to it. This fork's repo name is long
+          # enough that the resulting path passes the 108-byte unix socket limit
+          # (upstream's /home/runner/work/containerd/containerd fits), so run the
+          # script through a short symlink to the workspace.
+          sudo ln -sfn "$GITHUB_WORKSPACE" /c
+          # Seal: crictl's default 2s RPC timeout is too short for `crictl rm -f`
+          # right after a checkpoint on current runner images (criu 4.3): the
+          # stop deadline expires while the container is still being killed.
+          # Upstream release/2.2 later raised this to 30s inside the script
+          # itself; that script is a CVE-patched path, so set the same 30s via the
+          # crictl config file install-critools wrote, leaving the script as is.
+          echo "timeout: 30" | sudo tee -a /etc/crictl.yaml
+          cd /c
+          sudo -E PATH=$PATH ./contrib/checkpoint/checkpoint-restore-cri-test.sh
+
+      # Log the status of this VM to investigate issues like
+      # https://github.com/containerd/containerd/issues/4969
+      - name: Host Status
+        if: always()
+        run: |
+          set -x
+          mount
+          df
+          losetup -l
+      - name: Kernel Message
+        if: failure()
+        run: |
+          sudo lsmod
+          sudo dmesg -T -f kern
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: always()
+        with:
+          name: TestResults ${{ matrix.runtime }} ${{matrix.runc}} ${{ matrix.os }} ${{ matrix.cgroup_driver }}
+          path: |
+            *-junit.xml
+            *-gotest.json
+            ${{github.workspace}}/report/*.xml
+            ${{github.workspace}}/report/*.log
+
+  integration-vagrant:
+    name: Vagrant integration (${{ matrix.box }}, ${{ matrix.cgroup_driver }}, ${{ matrix.runc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - box: fedora/43-cloud-base
+            cgroup_driver: cgroupfs
+            runc: runc
+          - box: fedora/43-cloud-base
+            cgroup_driver: systemd
+            runc: runc
+          - box: fedora/43-cloud-base
+            cgroup_driver: cgroupfs
+            runc: crun
+          - box: fedora/43-cloud-base
+            cgroup_driver: systemd
+            runc: crun
+            # We have to keep EL8 to test old glibc, cgroup, kernel, etc.
+            # The image was changed from rockylinux/8 to almalinux/8,
+            # as the former one no longer works:
+            # https://github.com/containerd/containerd/pull/10297
+          - box: almalinux/8
+            cgroup_driver: cgroupfs
+            runc: runc
+          - box: almalinux/8
+            cgroup_driver: systemd
+            runc: runc
+          - box: almalinux/9
+            cgroup_driver: cgroupfs
+            runc: runc
+          - box: almalinux/9
+            cgroup_driver: systemd
+            runc: runc
+    env:
+      BOX: ${{ matrix.box }}
+      CGROUP_DRIVER: ${{ matrix.cgroup_driver }}
+      RUNC_FLAVOR: ${{ matrix.runc }}
+    steps:
+      - name: Show the host info
+        run: |
+          set -x
+          uname -a
+          cat /etc/os-release
+          cat /proc/cpuinfo
+          free -mt
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /root/.vagrant.d
+          key: vagrant-${{ matrix.box }}
+      - name: Set up vagrant
+        run: |
+          # Canonical's Vagrant 2.2.19 dpkg cannot download Fedora 38 image: https://bugs.launchpad.net/vagrant/+bug/2017828
+          # So we have to install Vagrant >= 2.3.1 from the upstream: https://github.com/opencontainers/runc/blob/v1.1.8/.cirrus.yml#L41-L49
+          curl -fsSL https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get install -y libvirt-daemon libvirt-daemon-system vagrant ovmf
+          # https://github.com/vagrant-libvirt/vagrant-libvirt/issues/1725#issuecomment-1454058646
+          sudo cp /usr/share/OVMF/OVMF_VARS_4M.fd /var/lib/libvirt/qemu/nvram/
+          sudo systemctl enable --now libvirtd
+          sudo apt-get build-dep -y ruby-libvirt
+          sudo apt-get install -y --no-install-recommends libxslt-dev libxml2-dev libvirt-dev ruby-bundler ruby-dev zlib1g-dev
+          # Seal: upstream release/2.2 commit 8f123e4f ("ci: pin fog-json to resolve
+          # gem conflict"): newer fog-json needs json >= 2.19, which conflicts with
+          # the json 2.7.2 Vagrant's embedded Ruby has already loaded.
+          sudo env VAGRANT_DISABLE_STRICT_DEPENDENCY_ENFORCEMENT=1 vagrant plugin uninstall fog-json || true
+          sudo env VAGRANT_DISABLE_STRICT_DEPENDENCY_ENFORCEMENT=1 vagrant plugin install fog-json --plugin-version 1.2.0
+          sudo env VAGRANT_DISABLE_STRICT_DEPENDENCY_ENFORCEMENT=1 vagrant plugin install vagrant-libvirt
+      # Seal: upstream release/2.2 commit 77c6886d ("Ignore NOCHANGE error", in
+      # v2.2.4+): current almalinux/9 boxes ship with the root partition already
+      # at full size, so growpart exits 1 with NOCHANGE and the first
+      # provisioner fails. Applied to the runner's checkout only (it is rsynced
+      # into the VM); the shipped source keeps v2.2.1's script.
+      - name: Tolerate growpart NOCHANGE (upstream 77c6886d)
+        run: |
+          python3 - <<'PY'
+          p = 'script/resize-vagrant-root.sh'
+          s = open(p).read()
+          old = '    growpart "/dev/$dev" "$part"\n'
+          new = ('    # growpart prints "NOCHANGE" when the partition is already at max size\n'
+                 '    out=$(growpart "/dev/$dev" "$part" 2>&1) || grep -q "^NOCHANGE:" <<< "$out"\n')
+          assert s.count(old) == 1, 'unexpected resize-vagrant-root.sh'
+          open(p, 'w').write(s.replace(old, new))
+          PY
+          git diff script/resize-vagrant-root.sh
+      - name: Boot VM
+        run: |
+          if  [ "$BOX" = "fedora/43-cloud-base" ]; then
+            # fedora/41-cloud-base seems the last version available in https://portal.cloud.hashicorp.com/vagrant/discover/fedora
+            sudo vagrant box add fedora/43-cloud-base https://download.fedoraproject.org/pub/fedora/linux/releases/43/Cloud/x86_64/images/Fedora-Cloud-Base-Vagrant-libvirt-43-1.6.x86_64.vagrant.libvirt.box
+          fi
+          sudo BOX=$BOX RUNC_FLAVOR=$RUNC_FLAVOR vagrant up --no-tty
+      - name: test-integration
+        run: sudo BOX=$BOX RUNC_FLAVOR=$RUNC_FLAVOR vagrant up --provision-with=selinux,install-runc,install-gotestsum,test-integration
+      - name: test-cri-integration
+        run: sudo BOX=$BOX CGROUP_DRIVER=$CGROUP_DRIVER RUNC_FLAVOR=$RUNC_FLAVOR vagrant up --provision-with=selinux,install-runc,install-gotestsum,test-cri-integration
+      - name: test-cri
+        run: sudo BOX=$BOX CGROUP_DRIVER=$CGROUP_DRIVER RUNC_FLAVOR=$RUNC_FLAVOR vagrant up --provision-with=selinux,install-runc,install-gotestsum,test-cri
+      - name: dump-dmesg
+        if: always()
+        run: sudo BOX=$BOX vagrant ssh -c "sudo dmesg -T -f kern"
+
+  # Upstream node-e2e.yml, called from ci.yml. Upstream checks out kubernetes'
+  # default branch; that moves, so this pins v1.35.0, the Kubernetes release
+  # current when containerd v2.2.1 shipped (2025-12-18).
+  node-e2e:
+    name: E2E / Kubernetes Node
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout containerd
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: src/github.com/containerd/containerd
+
+      - name: Checkout Kubernetes
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.35.0
+          path: src/k8s.io/kubernetes
+
+      - name: Install Go
+        uses: ./src/github.com/containerd/containerd/.github/actions/install-go
+
+      - name: Set Up Environment
+        run: |
+          set -e -x
+          # Disable swap to allow kubelet to start.
+          sudo swapoff -a
+          sudo apt-get update
+          sudo apt-get install -y gperf build-essential pkg-config
+          echo "GOPATH=${{ github.workspace }}" >> $GITHUB_ENV
+          echo "${{ github.workspace }}/bin" >> $GITHUB_PATH
+
+      - name: Build and Install containerd
+        working-directory: ./src/github.com/containerd/containerd
+        run: |
+          set -e -x
+          script/setup/install-seccomp
+          script/setup/install-runc
+          script/setup/install-cni $(grep containernetworking/plugins go.mod | awk '{print $2}')
+          make binaries GO_BUILD_FLAGS="-mod=vendor"
+          sudo make install
+
+      - name: Configure and Start containerd
+        run: |
+          set -e -x
+          # Stop and disable pre-existing containerd service to ensure a clean state.
+          if sudo systemctl is-active --quiet containerd; then
+            sudo systemctl stop containerd
+          fi
+          if sudo systemctl is-enabled --quiet containerd; then
+            sudo systemctl disable containerd
+          fi
+
+          sudo mkdir -p /etc/containerd
+          sudo tee /etc/containerd/config.toml > /dev/null <<EOF
+          version = 2
+          required_plugins = ["io.containerd.grpc.v1.cri"]
+          [plugins."io.containerd.grpc.v1.cri".containerd]
+            default_runtime_name = "runc"
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+            runtime_type = "io.containerd.runc.v2"
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+            # Ensure containerd uses the runc binary installed from source.
+            BinaryName = "/usr/local/sbin/runc"
+            SystemdCgroup = true
+          # Required for certain node e2e tests.
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.test-handler]
+            runtime_type = "io.containerd.runc.v2"
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.test-handler.options]
+            # Ensure containerd uses the runc binary installed from source.
+            BinaryName = "/usr/local/sbin/runc"
+            SystemdCgroup = true
+          EOF
+
+          sudo cp ./src/github.com/containerd/containerd/containerd.service /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start containerd
+
+          # Wait and verify the daemon is ready.
+          sleep 5
+          sudo ctr version
+
+      - name: Run Node E2E Tests
+        working-directory: ./src/k8s.io/kubernetes
+        run: |
+          # TODO: Remove "ResourceMetrics" feature skip once containerd supports ListMetricDescriptors:
+          # https://github.com/kubernetes/kubernetes/blob/v1.33.2/test/e2e_node/resource_metrics_test.go#L67-L71
+          sudo make test-e2e-node \
+            FOCUS='\[NodeConformance\]|\[Feature:.+\]|\[Feature\]' \
+            SKIP='\[Flaky\]|\[Slow\]|\[Serial\]|\[Feature:UserNamespacesSupport\]|\[Feature:PodLifecycleSleepActionAllowZero\]|\[Feature:UserNamespacesPodSecurityStandards\]|\[Feature:KubeletCredentialProviders\]|\[Feature:LockContention\]|\[Feature:SCTPConnectivity\]|\[Feature:ResourceMetrics\]|\[Alpha\]' \
+            TEST_ARGS='--kubelet-flags="--cgroup-driver=systemd --cgroups-per-qos=true --cgroup-root=/ --runtime-cgroups=/system.slice/containerd.service"'
+
+      - name: Collect Logs on Failure
+        if: failure()
+        run: |
+          ARTIFACT_DIR=./_artifacts
+          mkdir -p ${ARTIFACT_DIR}
+          KUBELET_LOG_SRC=$(sudo find /tmp/_artifacts -name "kubelet.log" | head -n 1)
+          if [ -f "$KUBELET_LOG_SRC" ]; then
+            sudo cp "$KUBELET_LOG_SRC" "${ARTIFACT_DIR}/kubelet.log"
+          else
+            echo "Kubelet log file not found." > "${ARTIFACT_DIR}/kubelet.log"
+          fi
+          sudo journalctl -u containerd --no-pager > "${ARTIFACT_DIR}/containerd.log"
+
+      - name: Upload Log Artifacts
+        if: failure()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: e2e-logs
+          path: ./_artifacts/
+
+  test:
+    name: Test on ${{ matrix.os }} (go ${{ matrix.go-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Mirrors upstream ci.yml for v2.2.1: both toolchain lines (1.24, the
+        # go.mod floor line, and 1.25) on every OS, plus the Linux arm64 leg.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        go-version: ['1.24.11', '1.25.5']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '${{ matrix.go-version }}'
+          cache: false
+
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libbtrfs-dev libseccomp-dev pkg-config
+
+      # pkg/archive/compression's TestCompressDecompressPigz skips unless
+      # `unpigz` is on PATH. The Linux runner images ship it; macOS and Windows
+      # do not, so install it there and the pigz decompression path is tested
+      # on every OS.
+      - name: Install pigz (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install pigz
+          unpigz --version
+
+      - name: Install pigz (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CONDA_PLUGINS_AUTO_ACCEPT_TOS: 'yes'
+        run: |
+          & "$env:CONDA\Scripts\conda.exe" create --yes --quiet --prefix "$env:RUNNER_TEMP\pigz" --override-channels -c conda-forge pigz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\pigz\Library\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:RUNNER_TEMP\pigz\Library\bin\unpigz.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run tests
+        shell: bash
+        env:
+          GOFLAGS: -mod=vendor
+          TF: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          ALL=$(go list ./...)
+          PKGS=$(printf '%s\n' "$ALL" | grep -Ev '/integration|/cmd/|/contrib/|plugins/snapshots/btrfs|plugins/snapshots/devmapper|plugins/snapshots/blockfile|core/snapshots/testsuite|plugins/snapshots/overlay/overlayutils')
+          MANDATORY="github.com/containerd/containerd/v2/client
+          github.com/containerd/containerd/v2/core/images
+          github.com/containerd/containerd/v2/core/mount
+          github.com/containerd/containerd/v2/core/runtime/v2
+          github.com/containerd/containerd/v2/internal/cri/config
+          github.com/containerd/containerd/v2/internal/cri/io
+          github.com/containerd/containerd/v2/internal/cri/labels
+          github.com/containerd/containerd/v2/internal/cri/server
+          github.com/containerd/containerd/v2/internal/cri/util
+          github.com/containerd/containerd/v2/pkg/archive
+          github.com/containerd/containerd/v2/pkg/labels
+          github.com/containerd/containerd/v2/pkg/oci
+          github.com/containerd/containerd/v2/plugins/cri/runtime"
+          while IFS= read -r pkg; do
+            pkg=$(printf '%s' "$pkg" | tr -d '[:space:]')
+            [ -n "$pkg" ] || continue
+            if printf '%s\n' "$ALL" | grep -Fxq "$pkg"; then
+              if ! printf '%s\n' "$PKGS" | grep -Fxq "$pkg"; then
+                echo "ERROR: mandatory-coverage package '$pkg' was filtered out of the test list"
+                exit 1
+              fi
+            fi
+          done <<< "$MANDATORY"
+          echo "Packages under test: $(printf '%s\n' "$PKGS" | wc -l)"
+          RUN=()
+          if [ -n "$TF" ]; then RUN=(-run "$TF"); fi
+          LOG="$RUNNER_TEMP/go-test.log"
+          set +e
+          # No -short: upstream's `make test` does not pass it, and the only
+          # test it gates (TestSourceDateEpoch's repro half) lives in
+          # pkg/archive/tar_test.go, a file the CVE fixes touch.
+          go test -v -timeout 20m ${RUN[@]+"${RUN[@]}"} $PKGS 2>&1 | tee "$LOG"
+          rc=${PIPESTATUS[0]}
+          set -e
+          OK_PKGS=$(awk '/^ok /{c++} END{print c+0}' "$LOG")
+          FAIL_PKGS=$(awk '/^FAIL[[:space:]]/{c++} END{print c+0}' "$LOG")
+          NOTEST_PKGS=$(awk '/^\?[[:space:]]/{c++} END{print c+0}' "$LOG")
+          PASS_TOP=$(awk '/^--- PASS/{c++} END{print c+0}' "$LOG")
+          PASS_ALL=$(awk '/^[[:space:]]*--- PASS/{c++} END{print c+0}' "$LOG")
+          FAIL_ALL=$(awk '/^[[:space:]]*--- FAIL/{c++} END{print c+0}' "$LOG")
+          SKIP_ALL=$(awk '/^[[:space:]]*--- SKIP/{c++} END{print c+0}' "$LOG")
+          echo "=== SUMMARY: packages ok=$OK_PKGS failed=$FAIL_PKGS no-test-files=$NOTEST_PKGS; tests passed=$PASS_TOP (incl. subtests $PASS_ALL) failed=$FAIL_ALL skipped=$SKIP_ALL; go test exit=$rc"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          if [ "$OK_PKGS" -eq 0 ]; then
+            echo "ERROR: no package reported ok -- no tests ran"
+            exit 1
+          fi
+
+      # go test -v prints a subtest's t.Skip message where it is raised, far
+      # from the parent's "--- SKIP" summary line. Pair them up per package so
+      # every skipped test is listed next to its reason.
+      - name: Report skipped tests and reasons
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/go-test.log"
+          if [ ! -f "$LOG" ]; then
+            echo "no go test log"
+            exit 0
+          fi
+          echo "=== SKIPPED TESTS: package | test | reason (the t.Skip message the test logged)"
+          awk '
+            { sub(/\r$/, "") }
+            /^=== (RUN|NAME|CONT|PAUSE) / { cur = $3; next }
+            /^[[:space:]]+[A-Za-z0-9_]+\.go:[0-9]+: / {
+              if (cur != "") { line = $0; sub(/^[[:space:]]+/, "", line); msg[cur] = line }
+              next
+            }
+            /^[[:space:]]*--- SKIP: / { n++; name[n] = $3; next }
+            /^(ok|FAIL)[[:space:]]/ {
+              for (i = 1; i <= n; i++) {
+                r = (name[i] in msg) ? msg[name[i]] : "(test gave no skip message)"
+                if (r ~ /^[A-Za-z0-9_]+\.go:[0-9]+: *$/) {
+                  # Bare t.Skip(): show the condition guarding it in the source.
+                  split(r, loc, ":")
+                  dir = $2; sub(/^github\.com\/containerd\/containerd\/v2\/?/, "", dir)
+                  src = (dir == "" ? "" : dir "/") loc[1]; want = loc[2] - 1; ln = 0; guard = ""
+                  while ((getline sl < src) > 0) { ln++; if (ln == want) { guard = sl; break } }
+                  close(src)
+                  sub(/^[[:space:]]+/, "", guard)
+                  r = r "bare t.Skip() guarded by: " guard
+                }
+                printf "SKIP | %s | %s | %s\n", $2, name[i], r
+                total++
+              }
+              n = 0; cur = ""; split("", msg)
+              next
+            }
+            END { printf "=== %d skipped tests listed\n", total + 0 }
+          ' "$LOG"
